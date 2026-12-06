@@ -1,369 +1,297 @@
-﻿using Android.Media;
-using Microsoft.AspNetCore.Components;
+﻿#nullable enable
+
 using System.Globalization;
+using LanguagePlayer.Models;
+using LanguagePlayer.Services;
+using Microsoft.AspNetCore.Components;
 
 namespace LanguagePlayer.Pages;
 
-public partial class Index
+public partial class Index : IDisposable
 {
-    private int _pageIndex;
-    private int _sentenceIndex;
-    private int _audioPageIndex;
-
     private const string LanguageFolder = "/storage/emulated/0/Jazyky/Francais";
 
-    private bool disabled;
+    // Kept as "MyKey" so the position saved by older versions is still read.
+    private const string PositionStorageKey = "MyKey";
 
-    private const int Shifter = 1;
-    private string _audioFolder;
+    // Book opened when no position is saved yet; falls back to the first book if it is missing.
+    private const string DefaultBook = "10000";
 
-    private readonly List<List<string>> _pagesSlovak = new();
-    private readonly List<List<string>> _pagesForeign = new();
-    private readonly List<List<string>> _pagesForeignWord = new();
+    private const string SpeedPreferenceKey = "Speed";
+    private const string DefaultSpeed = "1.0";
 
-    List<string> pages = new();
+    private static readonly string[] Speeds = { "0.8", "0.9", DefaultSpeed, "1.1", "1.2" };
 
-    private List<string> books = new()
+    [Inject] private IAudioPlayer Audio { get; set; } = default!;
+
+    private List<string> _books = new();
+    private Book? _book;
+    private int _pageIndex;
+    private int _sentenceIndex;
+    private string _speed = DefaultSpeed;
+    private bool _showTranslation;
+    private string? _error;
+
+    private Sentence? CurrentSentence =>
+        _book is null ? null : _book.Pages[_pageIndex].Sentences[_sentenceIndex];
+
+    private int SentenceCount => _book?.Pages[_pageIndex].Sentences.Count ?? 0;
+
+    /// <summary>Zero-based indexes of pages that have at least one sentence.</summary>
+    private IEnumerable<int> SelectablePages =>
+        _book is null
+            ? Enumerable.Empty<int>()
+            : Enumerable.Range(0, _book.Pages.Count).Where(HasSentences);
+
+    protected override Task OnInitializedAsync()
     {
-        "5000", "7500", "8500", "10000"
-    };
-
-    private List<string> speeds = new()
-    {
-        "0.8", "0.9", "1.0", "1.1", "1.2"
-    };
-
-    private string txtSlovak;
-    private string txtForeign;
-    private string txtPage;
-    private string txtSentence;
-    private string txtSentencesCount;
-    private string txtForeignWord;
-    private string selectForeignWord;
-    private string selectBook;
-    private string selectSpeed = "1.0";
-
-    private MediaPlayer _mediaPlayer;
-
-    protected override async Task OnInitializedAsync()
-    {
-        string generalToken = await SecureStorage.Default.GetAsync("MyKey");
-
-        int book = 10000;
-
-        if (generalToken != null)
-        {
-            var tokens = generalToken.Split(";");
-
-            _pageIndex = int.Parse(tokens[1]);
-            _sentenceIndex = int.Parse(tokens[2]);
-            book = int.Parse(tokens[0]);
-        }
-
-        txtPage = (_pageIndex + 1).ToString();
-        selectForeignWord = (_pageIndex + 1).ToString();
-        txtSentence = (_sentenceIndex + 1).ToString();
-
-        selectBook = book.ToString();
-
-        LoadData(book);
+        _speed = LoadSpeed();
+        return InitializeAsync();
     }
 
-    private void LoadData(int book)
+    private async Task InitializeAsync()
     {
-        _audioPageIndex = _pageIndex + Shifter;
-        _audioFolder = book.ToString();
-
-        var file = _audioFolder + ".txt";
-        var path = Path.Combine(LanguageFolder, $"{file}");
-        var text = File.ReadAllText(path);
-        var splitPages = text.Split("--NEW_PAGE--");
-
-        _pagesSlovak.Clear();
-        _pagesForeign.Clear();
-        _pagesForeignWord.Clear();
-        pages.Clear();
-
-        if (book == 5000)
+        _error = null;
+        _books = DiscoverBooks();
+        if (_books.Count == 0)
         {
-            foreach (var splitPage in splitPages)
+            _error ??= $"No books (*.txt) found in {LanguageFolder}.";
+            return;
+        }
+
+        var (book, page, sentence) = await ReadSavedPositionAsync();
+        if (book is null || !_books.Contains(book))
+        {
+            (book, page, sentence) = (_books.Contains(DefaultBook) ? DefaultBook : _books[0], 0, 0);
+        }
+
+        await LoadBookAsync(book, page, sentence);
+    }
+
+    private List<string> DiscoverBooks()
+    {
+        try
+        {
+            return Directory.EnumerateFiles(LanguageFolder, "*.txt")
+                .Select(Path.GetFileNameWithoutExtension)
+                .OfType<string>()
+                .OrderBy(name => int.TryParse(name, out var n) ? n : int.MaxValue)
+                .ThenBy(name => name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _error = $"Cannot read {LanguageFolder}. Allow \"All files access\" for this app, then press Retry. ({ex.Message})";
+            return new List<string>();
+        }
+    }
+
+    private async Task LoadBookAsync(string name, int page, int sentence)
+    {
+        Audio.Stop();
+        _error = null;
+
+        try
+        {
+            var text = await File.ReadAllTextAsync(Path.Combine(LanguageFolder, name + ".txt"));
+            var book = BookParser.Parse(name, text);
+            if (!book.Pages.Any(p => p.Sentences.Count > 0))
             {
-                var pageSlovak = new List<string>();
-                var pageForeign = new List<string>();
-                var pageForeignWord = new List<string>();
-                var splitSentencesAndTranslations = splitPage.Split("\r\n\r\n");
-                foreach (var splitSentenceAndTranslation in splitSentencesAndTranslations)
-                {
-                    var splitSentenceAndTranslationTrim = splitSentenceAndTranslation.TrimStart();
-                    if (splitSentenceAndTranslationTrim.Length == 0)
-                    {
-                        continue;
-                    }
-
-                    var slovakSentenceTrim =
-                        splitSentenceAndTranslationTrim.Substring(0,
-                            splitSentenceAndTranslationTrim.IndexOf("\r\n"));
-                    var foreignSentenceTrim =
-                        splitSentenceAndTranslationTrim.Substring(splitSentenceAndTranslationTrim.TrimEnd()
-                            .LastIndexOf("\r\n"));
-                    // todo get rid of  * and -- in foreignSentenceTrim
-
-
-                    var trimmed = splitSentenceAndTranslationTrim.TrimEnd();
-                    var foreignWordTrim = trimmed.Substring(trimmed.IndexOf("\r\n"),
-                        trimmed.LastIndexOf("\r\n") - trimmed.IndexOf("\r\n"));
-
-                    pageSlovak.Add(slovakSentenceTrim);
-                    pageForeign.Add(foreignSentenceTrim.TrimStart());
-                    pageForeignWord.Add(foreignWordTrim.TrimStart());
-                }
-
-                _pagesSlovak.Add(pageSlovak);
-                _pagesForeign.Add(pageForeign);
-                _pagesForeignWord.Add(pageForeignWord);
+                throw new InvalidDataException("the file has no sentences");
             }
 
-            for (var i = 1; i < _pagesSlovak.Count; i++)
-            {
-                pages.Add(i.ToString());
-            }
+            _book = book;
         }
-        else if (book == 7500 || book == 8500 || book == 10000)
+        catch (Exception ex)
         {
-            foreach (var splitPage in splitPages)
-            {
-                var pageSlovak = new List<string>();
-                var pageForeign = new List<string>();
-                var pageForeignWord = new List<string>();
-                var splitSentencesAndTranslations = splitPage.Split("\r\n\r\n");
-                foreach (var splitSentenceAndTranslation in splitSentencesAndTranslations)
-                {
-                    var splitSentenceAndTranslationTrim = splitSentenceAndTranslation.TrimStart();
-                    if (splitSentenceAndTranslationTrim.Length == 0)
-                    {
-                        continue;
-                    }
-
-                    var slovakSentenceTrim =
-                        splitSentenceAndTranslationTrim.Substring(0,
-                            splitSentenceAndTranslationTrim.IndexOf("\r\n"));
-                    var foreignSentenceTrim =
-                        splitSentenceAndTranslationTrim.Substring(splitSentenceAndTranslationTrim.TrimEnd()
-                            .LastIndexOf("\r\n"));
-
-                    var trimmed = splitSentenceAndTranslationTrim.TrimEnd();
-                    var foreignWordTrim = trimmed.Substring(trimmed.IndexOf("\r\n"),
-                        trimmed.LastIndexOf("\r\n") - trimmed.IndexOf("\r\n"));
-
-                    pageSlovak.Add(slovakSentenceTrim);
-                    pageForeign.Add(foreignSentenceTrim.TrimStart());
-                    pageForeignWord.Add(foreignWordTrim.TrimStart());
-                }
-
-                _pagesSlovak.Add(pageSlovak);
-                _pagesForeign.Add(pageForeign);
-                _pagesForeignWord.Add(pageForeignWord);
-            }
-
-            for (var i = 1; i < _pagesSlovak.Count; i++)
-            {
-                pages.Add(i.ToString());
-            }
+            _book = null;
+            _error = $"Cannot load book {name}: {ex.Message}";
+            return;
         }
 
-        txtSlovak = _pagesSlovak[_pageIndex][_sentenceIndex];
-        txtForeign = _pagesForeign[_pageIndex][_sentenceIndex];
-        txtForeignWord = _pagesForeignWord[_pageIndex][_sentenceIndex];
-
-        txtSentencesCount = "/" + _pagesSlovak[_pageIndex].Count.ToString();
-
-        Data_Loaded();
+        await GoToAsync(page, sentence);
     }
 
-    private async void Data_Loaded()
+    /// <summary>Moves to the given position, clamped to a valid one, and saves it.</summary>
+    private async Task GoToAsync(int page, int sentence)
     {
-        var audioIndex = _sentenceIndex + 1;
-        var audioIndexStr = audioIndex.ToString();
-        if (audioIndexStr.Length == 1)
-        {
-            audioIndexStr = "0" + audioIndexStr;
-        }
-
-        _audioPageIndex = _pageIndex + Shifter;
-        selectForeignWord = (_pageIndex + 1).ToString();
-    }
-
-    private async void btnNext_Click()
-    {
-        StopIfPlaying();
-
-        _sentenceIndex += 1;
-        var length = _pagesSlovak[_pageIndex].Count;
-        if (length - _sentenceIndex == 0) // get new page
-        {
-            _pageIndex += 1;
-            _sentenceIndex = 0;
-        }
-
-        txtSentencesCount = "/" + _pagesSlovak[_pageIndex].Count.ToString();
-
-        var audioSentenceIndex = _sentenceIndex + 1;
-        var audioSentenceIndexStr = audioSentenceIndex.ToString();
-        if (audioSentenceIndexStr.Length == 1)
-        {
-            audioSentenceIndexStr = "0" + audioSentenceIndexStr;
-        }
-
-        _audioPageIndex = _pageIndex + Shifter;
-
-        txtPage = (_pageIndex + 1).ToString();
-        selectForeignWord = (_pageIndex + 1).ToString();
-        txtSentence = (_sentenceIndex + 1).ToString();
-
-        txtSlovak = _pagesSlovak[_pageIndex][_sentenceIndex];
-        txtForeign = _pagesForeign[_pageIndex][_sentenceIndex];
-        txtForeignWord = _pagesForeignWord[_pageIndex][_sentenceIndex];
-
-        await SecureStorage.Default.SetAsync("MyKey",
-            selectBook + ";" + _pageIndex.ToString() + ";" + _sentenceIndex.ToString());
-    }
-
-    private async void btnPrevious_Click()
-    {
-        StopIfPlaying();
-
-        _sentenceIndex -= 1;
-
-        if (_sentenceIndex == -1) // get previous page
-        {
-            _pageIndex -= 1;
-            var length = _pagesSlovak[_pageIndex].Count;
-            _sentenceIndex = length - 1;
-        }
-
-        txtSentencesCount = "/" + _pagesSlovak[_pageIndex].Count.ToString();
-
-        var audioSentenceIndex = _sentenceIndex + 1;
-        var audioSentenceIndexStr = audioSentenceIndex.ToString();
-        if (audioSentenceIndexStr.Length == 1)
-        {
-            audioSentenceIndexStr = "0" + audioSentenceIndexStr;
-        }
-
-        _audioPageIndex = _pageIndex + Shifter;
-
-        txtPage = (_pageIndex + 1).ToString();
-        selectForeignWord = (_pageIndex + 1).ToString();
-        txtSentence = (_sentenceIndex + 1).ToString();
-
-        txtSlovak = _pagesSlovak[_pageIndex][_sentenceIndex];
-        txtForeign = _pagesForeign[_pageIndex][_sentenceIndex];
-        txtForeignWord = _pagesForeignWord[_pageIndex][_sentenceIndex];
-
-        await SecureStorage.Default.SetAsync("MyKey",
-            selectBook + ";" + _pageIndex.ToString() + ";" + _sentenceIndex.ToString());
-    }
-
-    private async void PlayAudio(string audioSentenceIndexStr)
-    {
-        if (_mediaPlayer != null && _mediaPlayer.IsPlaying)
-        {
-            _mediaPlayer.Stop();
-            _mediaPlayer.Dispose();
-        }
-
-        _mediaPlayer?.Dispose();
-        _mediaPlayer = new MediaPlayer();
-
-        var uri = Android.Net.Uri.Parse("file://" + LanguageFolder + "/" + _audioFolder + "/" + _audioPageIndex +
-                                        "/Sentence" + audioSentenceIndexStr + ".MP3");
-
-        _mediaPlayer.SetDataSource(Platform.CurrentActivity, uri);
-        _mediaPlayer.Prepare();
-        _mediaPlayer.Looping = true;
-        _mediaPlayer.PlaybackParams = _mediaPlayer.PlaybackParams.SetSpeed(float.Parse(selectSpeed, CultureInfo.InvariantCulture)) ?? throw new InvalidOperationException();
-        _mediaPlayer.Start();
-    }
-
-    private void StopIfPlaying()
-    {
-        if (_mediaPlayer != null && _mediaPlayer.IsPlaying)
-        {
-            _mediaPlayer.Stop();
-        }
-    }
-
-    private void btnPlayStop_Click()
-    {
-        if (_mediaPlayer != null && _mediaPlayer.IsPlaying)
-        {
-            _mediaPlayer.Stop();
-        }
-        else
-        {
-            var audioIndex = _sentenceIndex + 1;
-            var audioIndexStr = audioIndex.ToString();
-            if (audioIndexStr.Length == 1)
-            {
-                audioIndexStr = "0" + audioIndexStr;
-            }
-
-            PlayAudio(audioIndexStr);
-        }
-    }
-
-    private void PageValueChangeHandler(ChangeEventArgs e)
-    {
-        if (e.Value == null)
+        if (_book is null)
         {
             return;
         }
 
-        var pageIndexStr = e.Value.ToString();
-        txtPage = pageIndexStr;
-        int.TryParse(pageIndexStr, out var pageIndex);
-
-        var audioSentenceIndex = _sentenceIndex + 1;
-        var audioSentenceIndexStr = audioSentenceIndex.ToString();
-        if (audioSentenceIndexStr.Length == 1)
+        page = Math.Clamp(page, 0, _book.Pages.Count - 1);
+        if (!HasSentences(page))
         {
-            audioSentenceIndexStr = "0" + audioSentenceIndexStr;
+            page = FindPage(page, +1) ?? FindPage(page, -1) ?? 0;
         }
 
-        pageIndex -= 1; // align with zero based indexing
-        _audioPageIndex = pageIndex + Shifter;
+        _pageIndex = page;
+        _sentenceIndex = Math.Clamp(sentence, 0, SentenceCount - 1);
 
-        PlayAudio(audioSentenceIndexStr);
-
-        txtSlovak = _pagesSlovak[pageIndex][_sentenceIndex];
-        txtForeign = _pagesForeign[pageIndex][_sentenceIndex];
-        txtForeignWord = _pagesForeignWord[_pageIndex][_sentenceIndex];
-        _pageIndex = pageIndex;
+        await SavePositionAsync();
     }
 
-    private void BookValueChangeHandler(ChangeEventArgs e)
+    private async Task OnNextClick()
     {
-        if (e.Value != null)
+        Audio.Stop();
+
+        if (_sentenceIndex + 1 < SentenceCount)
         {
-            _ = int.TryParse(e.Value.ToString(), out var book);
-            selectBook = book.ToString();
-            LoadData(book);
+            await GoToAsync(_pageIndex, _sentenceIndex + 1);
+        }
+        else if (FindPage(_pageIndex + 1, +1) is { } next)
+        {
+            await GoToAsync(next, 0);
         }
     }
 
-    private void SpeedValueChangeHandler(ChangeEventArgs e)
+    private async Task OnPreviousClick()
     {
-        if (e.Value != null)
+        Audio.Stop();
+
+        if (_sentenceIndex > 0)
         {
-            selectSpeed = e.Value.ToString();
+            await GoToAsync(_pageIndex, _sentenceIndex - 1);
+        }
+        else if (FindPage(_pageIndex - 1, -1) is { } previous)
+        {
+            await GoToAsync(previous, int.MaxValue); // clamped to the last sentence
         }
     }
 
-    private void CheckboxChanged(ChangeEventArgs e)
+    private void OnPlayStopClick()
     {
-        if (e.Value != null)
+        if (Audio.IsPlaying)
         {
-            disabled = (bool) e.Value;
+            Audio.Stop();
+        }
+        else
+        {
+            PlayCurrent();
         }
     }
+
+    private async Task OnPageChanged(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var pageNumber))
+        {
+            await GoToAsync(pageNumber - 1, 0);
+            PlayCurrent();
+        }
+    }
+
+    private async Task OnSentenceChanged(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out var sentenceNumber))
+        {
+            Audio.Stop();
+            await GoToAsync(_pageIndex, sentenceNumber - 1);
+        }
+    }
+
+    private async Task OnBookChanged(ChangeEventArgs e)
+    {
+        var name = e.Value?.ToString();
+        if (name is not null && name != _book?.Name)
+        {
+            await LoadBookAsync(name, 0, 0);
+        }
+    }
+
+    private void OnSpeedChanged(ChangeEventArgs e)
+    {
+        _speed = e.Value?.ToString() ?? _speed;
+        Audio.SetSpeed(ParseSpeed(_speed));
+        Preferences.Default.Set(SpeedPreferenceKey, _speed);
+    }
+
+    /// <summary>The speed chosen last time, or 1.0 if none was saved or it is no longer in the list.</summary>
+    private static string LoadSpeed()
+    {
+        var saved = Preferences.Default.Get(SpeedPreferenceKey, DefaultSpeed);
+        return Speeds.Contains(saved) ? saved : DefaultSpeed;
+    }
+
+    private void PlayCurrent()
+    {
+        if (_book is null)
+        {
+            return;
+        }
+
+        // Audio layout: <LanguageFolder>/<book>/<page number>/SentenceNN.MP3
+        var path = Path.Combine(LanguageFolder, _book.Name, (_pageIndex + 1).ToString(),
+            $"Sentence{_sentenceIndex + 1:D2}.MP3");
+
+        try
+        {
+            Audio.Play(path, ParseSpeed(_speed));
+            _error = null;
+        }
+        catch (Exception ex)
+        {
+            _error = $"Cannot play {path}: {ex.Message}";
+        }
+    }
+
+    private bool HasSentences(int page) => _book!.Pages[page].Sentences.Count > 0;
+
+    /// <summary>First page with sentences, starting at <paramref name="from"/> and moving in <paramref name="step"/>.</summary>
+    private int? FindPage(int from, int step)
+    {
+        for (var p = from; _book is not null && p >= 0 && p < _book.Pages.Count; p += step)
+        {
+            if (HasSentences(p))
+            {
+                return p;
+            }
+        }
+
+        return null;
+    }
+
+    private static float ParseSpeed(string speed) =>
+        float.TryParse(speed, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ? value : 1f;
+
+    private async Task<(string? Book, int Page, int Sentence)> ReadSavedPositionAsync()
+    {
+        try
+        {
+            // Format: "<book>;<page index>;<sentence index>"
+            var saved = await SecureStorage.Default.GetAsync(PositionStorageKey);
+            var parts = saved?.Split(';');
+            if (parts is { Length: 3 }
+                && int.TryParse(parts[1], out var page)
+                && int.TryParse(parts[2], out var sentence))
+            {
+                return (parts[0], page, sentence);
+            }
+        }
+        catch (Exception)
+        {
+            // Unreadable storage (e.g. after a reinstall): start from the beginning.
+        }
+
+        return (null, 0, 0);
+    }
+
+    private async Task SavePositionAsync()
+    {
+        if (_book is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await SecureStorage.Default.SetAsync(PositionStorageKey, $"{_book.Name};{_pageIndex};{_sentenceIndex}");
+        }
+        catch (Exception)
+        {
+            // Losing the saved position is not worth interrupting the lesson.
+        }
+    }
+
+    public void Dispose() => Audio.Stop();
 }
